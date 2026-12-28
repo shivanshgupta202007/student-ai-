@@ -38,7 +38,7 @@ const Dashboard: React.FC = () => {
         const [startH, startM] = item.startTime.split(':').map(Number);
         const [endH, endM] = item.endTime.split(':').map(Number);
         if (!isNaN(startH) && !isNaN(endH)) {
-          const diff = (endH * 60 + (startM || 0)) - (startH * 60 + (startM || 0));
+          const diff = (endH * 60 + (endM || 0)) - (startH * 60 + (startM || 0));
           const duration = diff > 0 ? diff : 60;
           totalMinutes += duration;
         }
@@ -48,9 +48,16 @@ const Dashboard: React.FC = () => {
     setStudyHours(hours);
 
     const fetchMotivation = async () => {
+      const todayKey = `daily_motivation_${new Date().toISOString().slice(0, 10)}`;
+      const cachedQuote = localStorage.getItem(todayKey);
+      if (cachedQuote) {
+        setMotivation(cachedQuote);
+        return;
+      }
       try {
         const quote = await generateMotivation();
         setMotivation(quote);
+        localStorage.setItem(todayKey, quote);
       } catch (err) {
         console.error('Failed to fetch motivation quote:', err);
         setMotivation(

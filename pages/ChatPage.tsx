@@ -59,18 +59,27 @@ const ChatPage: React.FC = () => {
   const handleFileSelect = (e: React.ChangeEvent<HTMLInputElement>) => {
     if (e.target.files && e.target.files[0]) {
       const file = e.target.files[0];
+      if (file.size > 15 * 1024 * 1024) {
+        showToast('File is too large. Please select a file under 15 MB.', 'error');
+        e.target.value = '';
+        return;
+      }
       const reader = new FileReader();
       
       reader.onload = (event) => {
         if (event.target?.result) {
           setAttachments(prev => [...prev, {
             name: file.name,
-            mimeType: file.type,
+            mimeType: file.type || 'text/plain',
             data: event.target?.result as string
           }]);
         }
       };
+      reader.onerror = () => {
+        showToast('Could not read the selected file.', 'error');
+      };
       reader.readAsDataURL(file);
+      e.target.value = '';
     }
   };
 
@@ -187,8 +196,8 @@ const ChatPage: React.FC = () => {
       } else {
         showToast("Couldn't extract distinct flashcards. Try again with more detailed content.", 'error');
       }
-    } catch {
-      showToast("Error generating flashcards.", 'error');
+    } catch (err) {
+      showToast(err instanceof Error && err.message ? err.message : "Error generating flashcards.", 'error');
     } finally {
       setActionLoadingId(null);
     }
@@ -212,8 +221,8 @@ const ChatPage: React.FC = () => {
       } else {
         showToast("Could not extract a study schedule. Try giving specific tasks.", 'error');
       }
-    } catch {
-      showToast("Error scheduling items.", 'error');
+    } catch (err) {
+      showToast(err instanceof Error && err.message ? err.message : "Error scheduling items.", 'error');
     } finally {
       setActionLoadingId(null);
     }

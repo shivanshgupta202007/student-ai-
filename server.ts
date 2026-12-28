@@ -1,5 +1,5 @@
 import dotenv from 'dotenv';
-import express from 'express';
+import express, { type Request, type Response, type NextFunction } from 'express';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -53,6 +53,9 @@ function getGeminiClient(): GoogleGenAI {
           headers: {
             'User-Agent': 'aistudio-build',
           },
+          retryOptions: {
+            attempts: 1,
+          },
         },
       }),
     };
@@ -65,37 +68,66 @@ function formatGeminiError(err: unknown): { status: number; message: string } {
     return { status: err.status, message: err.message };
   }
 
-  const anyErr = err as { status?: number; statusCode?: number; code?: number; message?: string };
-  const status = anyErr?.status || anyErr?.statusCode || anyErr?.code || 500;
+  const anyErr = err as { status?: number; statusCode?: number; code?: number | string; message?: string; type?: string };
+  if (anyErr?.type === 'entity.too.large') {
+    return {
+      status: 413,
+      message: 'The uploaded file or message is too large. Please try a smaller file (under 15 MB).',
+    };
+  }
+  if (anyErr?.type === 'entity.parse.failed') {
+    return {
+      status: 400,
+      message: 'Invalid JSON in request body.',
+    };
+  }
+
+  const numericStatus =
+    typeof anyErr?.status === 'number'
+      ? anyErr.status
+      : typeof anyErr?.statusCode === 'number'
+        ? anyErr.statusCode
+        : typeof anyErr?.code === 'number'
+          ? anyErr.code
+          : 500;
   const rawMessage = typeof anyErr?.message === 'string' ? anyErr.message : '';
 
-  if (status === 400 && /API_KEY_INVALID|API key/i.test(rawMessage)) {
+  if (numericStatus === 400 && /API_KEY_INVALID|API key/i.test(rawMessage)) {
     return {
       status: 400,
       message: 'The configured Gemini API key is invalid. Please check it in Settings > Secrets.',
     };
   }
-  if (status === 403 || /PERMISSION_DENIED/i.test(rawMessage)) {
+  if (numericStatus === 403 || /PERMISSION_DENIED/i.test(rawMessage)) {
     return {
       status: 403,
       message: 'Permission denied by Gemini API. Please check your API key in Settings > Secrets.',
     };
   }
-  if (status === 429 || /RESOURCE_EXHAUSTED/i.test(rawMessage)) {
+  if (numericStatus === 429 || /RESOURCE_EXHAUSTED|rate limit/i.test(rawMessage)) {
+    const isDailyLimit = /per day|daily|quota/i.test(rawMessage);
     return {
       status: 429,
-      message: 'Gemini API rate limit or quota exceeded. Please try again shortly or check your API key quota in Settings > Secrets.',
+      message: isDailyLimit
+        ? 'Daily Gemini API quota reached for the current key. Please try again later or upgrade to a billing-enabled API key in Settings > Secrets.'
+        : 'Gemini API rate limit reached. Please wait a moment and try again.',
     };
   }
-  if (status === 404 || /NOT_FOUND/i.test(rawMessage)) {
+  if (numericStatus === 404 || /NOT_FOUND/i.test(rawMessage)) {
     return {
       status: 404,
       message: 'The requested AI model could not be found.',
     };
   }
+  if (/timeout|ETIMEDOUT|ECONNRESET|fetch failed|network/i.test(rawMessage)) {
+    return {
+      status: 504,
+      message: 'The AI service took too long to respond. Please try again.',
+    };
+  }
 
   return {
-    status: status >= 400 && status < 600 ? status : 500,
+    status: numericStatus >= 400 && numericStatus < 600 ? numericStatus : 500,
     message: 'Failed to communicate with the AI service. Please try again.',
   };
 }
@@ -107,10 +139,15 @@ async function withRetry<T>(fn: () => Promise<T>, retries = 2): Promise<T> {
       return await fn();
     } catch (err) {
       lastError = err;
-      const anyErr = err as { status?: number; statusCode?: number };
+      const anyErr = err as { status?: number; statusCode?: number; code?: string; message?: string };
       const status = anyErr?.status || anyErr?.statusCode;
-      const isTransient = status === 429 || status === 500 || status === 503 || status === 504;
-      if (!isTransient || attempt === retries) {
+      const msg = typeof anyErr?.message === 'string' ? anyErr.message : '';
+      const isTransientStatus = status === 500 || status === 503 || status === 504;
+      const isTransientNet =
+        anyErr?.code === 'ECONNRESET' ||
+        anyErr?.code === 'ETIMEDOUT' ||
+        /fetch failed|network|socket hang up/i.test(msg);
+      if ((!isTransientStatus && !isTransientNet) || attempt === retries) {
         throw err;
       }
       await new Promise((resolve) => setTimeout(resolve, 400 * Math.pow(2, attempt)));
@@ -119,10 +156,26 @@ async function withRetry<T>(fn: () => Promise<T>, retries = 2): Promise<T> {
   throw lastError;
 }
 
+function parseJsonArray(raw: string | undefined): unknown[] {
+  if (!raw) return [];
+  let cleaned = raw.trim();
+  const fenceMatch = cleaned.match(/```(?:json)?\s*([\s\S]*?)```/i);
+  if (fenceMatch && fenceMatch[1]) {
+    cleaned = fenceMatch[1].trim();
+  }
+  try {
+    const parsed = JSON.parse(cleaned);
+    return Array.isArray(parsed) ? parsed : [];
+  } catch {
+    throw new ApiError(502, 'The AI returned an unexpected response format. Please try again.');
+  }
+}
+
 function isAllowedAttachmentMime(mimeType: string): boolean {
   return (
     mimeType === 'application/pdf' ||
     mimeType === 'text/plain' ||
+    mimeType === 'text/markdown' ||
     mimeType === 'image/png' ||
     mimeType === 'image/jpeg' ||
     mimeType === 'image/jpg' ||
@@ -170,31 +223,53 @@ function sanitizeHistory(raw: unknown): HistoryItem[] {
   return items;
 }
 
+function sanitizeAttachment(raw: unknown): AttachmentInput {
+  if (!isPlainObject(raw)) {
+    throw new ApiError(400, 'Invalid file attachment.');
+  }
+  const mimeType = typeof raw.mimeType === 'string' ? raw.mimeType.trim().toLowerCase() : '';
+  const data = typeof raw.data === 'string' ? raw.data : '';
+  if (!mimeType || !data || !isAllowedAttachmentMime(mimeType)) {
+    throw new ApiError(400, 'Unsupported or invalid file attachment. Please use PNG, JPG, WebP, GIF, PDF, TXT, or MD.');
+  }
+  const cleanData = stripDataUrlPrefix(data);
+  if (!cleanData || cleanData.length > 20_000_000) {
+    throw new ApiError(400, 'File attachment is empty or exceeds the 15 MB size limit.');
+  }
+  return {
+    name: typeof raw.name === 'string' ? raw.name.slice(0, 200) : undefined,
+    mimeType: mimeType === 'image/jpg' ? 'image/jpeg' : mimeType,
+    data: cleanData,
+  };
+}
+
 function sanitizeAttachments(raw: unknown): AttachmentInput[] {
   if (!Array.isArray(raw)) return [];
-  const items: AttachmentInput[] = [];
-  for (const entry of raw.slice(0, 5)) {
-    if (!isPlainObject(entry)) continue;
-    const mimeType = typeof entry.mimeType === 'string' ? entry.mimeType.trim().toLowerCase() : '';
-    const data = typeof entry.data === 'string' ? entry.data : '';
-    if (!mimeType || !data || !isAllowedAttachmentMime(mimeType)) {
-      throw new ApiError(400, 'Unsupported or invalid file attachment.');
-    }
-    const cleanData = stripDataUrlPrefix(data);
-    if (!cleanData || cleanData.length > 20_000_000) {
-      throw new ApiError(400, 'File attachment is empty or exceeds the size limit.');
-    }
-    items.push({
-      name: typeof entry.name === 'string' ? entry.name.slice(0, 200) : undefined,
-      mimeType: mimeType === 'image/jpg' ? 'image/jpeg' : mimeType,
-      data: cleanData,
-    });
+  return raw.slice(0, 5).map((entry) => sanitizeAttachment(entry));
+}
+
+function toAttachmentBlock(att: AttachmentInput): InputBlock {
+  if (att.mimeType.startsWith('image/')) {
+    return {
+      type: 'image',
+      mime_type: att.mimeType,
+      data: att.data,
+    };
   }
-  return items;
+  return {
+    type: 'document',
+    mime_type: att.mimeType,
+    data: att.data,
+  };
 }
 
 const app = express();
 app.use(express.json({ limit: '25mb' }));
+
+// Health check
+app.get('/api/health', (_req, res) => {
+  res.json({ status: 'ok' });
+});
 
 // Streaming chat endpoint using Interactions API (stateless)
 app.post('/api/gemini/chat/stream', async (req, res) => {
@@ -212,22 +287,7 @@ app.post('/api/gemini/chat/stream', async (req, res) => {
 
     const ai = getGeminiClient();
 
-    const currentBlocks: InputBlock[] = [];
-    for (const att of attachments) {
-      if (att.mimeType.startsWith('image/')) {
-        currentBlocks.push({
-          type: 'image',
-          mime_type: att.mimeType,
-          data: att.data,
-        });
-      } else {
-        currentBlocks.push({
-          type: 'document',
-          mime_type: att.mimeType,
-          data: att.data,
-        });
-      }
-    }
+    const currentBlocks: InputBlock[] = attachments.map(toAttachmentBlock);
     if (message) {
       currentBlocks.push({ type: 'text', text: message });
     }
@@ -245,13 +305,17 @@ app.post('/api/gemini/chat/stream', async (req, res) => {
         : currentBlocks;
 
     const stream = await withRetry(() =>
-      ai.interactions.create({
-        model: MODEL,
-        input: inputSteps as Parameters<typeof ai.interactions.create>[0]['input'],
-        system_instruction: SYSTEM_INSTRUCTION,
-        stream: true,
-        store: false,
-      })
+      ai.interactions.create(
+        {
+          model: MODEL,
+          input: inputSteps as Parameters<typeof ai.interactions.create>[0]['input'],
+          system_instruction: SYSTEM_INSTRUCTION,
+          generation_config: { thinking_level: 'low' },
+          stream: true,
+          store: false,
+        },
+        { maxRetries: 0 }
+      )
     );
 
     res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
@@ -261,11 +325,14 @@ app.post('/api/gemini/chat/stream', async (req, res) => {
     res.flushHeaders?.();
 
     let closed = false;
-    req.on('close', () => {
-      closed = true;
+    res.on('close', () => {
+      if (!res.writableEnded) {
+        closed = true;
+      }
     });
 
     try {
+      let emittedText = false;
       for await (const event of stream) {
         if (closed) break;
         if (
@@ -273,16 +340,21 @@ app.post('/api/gemini/chat/stream', async (req, res) => {
           event.delta.type === 'text' &&
           event.delta.text
         ) {
+          emittedText = true;
           res.write(`data: ${JSON.stringify({ text: event.delta.text })}\n\n`);
         }
       }
       if (!closed) {
-        res.write('data: [DONE]\n\n');
+        if (!emittedText) {
+          res.write(`data: ${JSON.stringify({ error: 'No response received from the AI coach. Please try again.' })}\n\n`);
+        } else {
+          res.write('data: [DONE]\n\n');
+        }
         res.end();
       }
     } catch (streamErr) {
       console.error('Gemini stream error:', streamErr);
-      if (!closed) {
+      if (!closed && !res.writableEnded) {
         const formatted = formatGeminiError(streamErr);
         res.write(`data: ${JSON.stringify({ error: formatted.message })}\n\n`);
         res.end();
@@ -293,7 +365,7 @@ app.post('/api/gemini/chat/stream', async (req, res) => {
     const { status, message } = formatGeminiError(err);
     if (!res.headersSent) {
       res.status(status).json({ error: message });
-    } else {
+    } else if (!res.writableEnded) {
       res.write(`data: ${JSON.stringify({ error: message })}\n\n`);
       res.end();
     }
@@ -320,32 +392,48 @@ Context: ${textContext.substring(0, 10000)}.
 IMPORTANT: Ensure the content (front and back) is written in English. Return JSON array format with front, back, and difficulty ('easy', 'medium', 'hard').`;
 
     const interaction = await withRetry(() =>
-      ai.interactions.create({
-        model: MODEL,
-        input: prompt,
-        store: false,
-        response_format: {
-          type: 'text',
-          mime_type: 'application/json',
-          schema: {
-            type: 'array',
-            items: {
-              type: 'object',
-              properties: {
-                front: { type: 'string', description: 'Question or concept on front of card' },
-                back: { type: 'string', description: 'Answer or explanation on back' },
-                difficulty: { type: 'string', enum: ['easy', 'medium', 'hard'] },
+      ai.interactions.create(
+        {
+          model: MODEL,
+          input: prompt,
+          generation_config: { thinking_level: 'low' },
+          store: false,
+          response_format: {
+            type: 'text',
+            mime_type: 'application/json',
+            schema: {
+              type: 'array',
+              items: {
+                type: 'object',
+                properties: {
+                  front: { type: 'string', description: 'Question or concept on front of card' },
+                  back: { type: 'string', description: 'Answer or explanation on back' },
+                  difficulty: { type: 'string', enum: ['easy', 'medium', 'hard'] },
+                },
+                required: ['front', 'back', 'difficulty'],
               },
-              required: ['front', 'back', 'difficulty'],
             },
           },
         },
-      })
+        { maxRetries: 0 }
+      )
     );
 
-    const jsonStr = interaction.output_text?.trim() || '[]';
-    const parsed = JSON.parse(jsonStr);
-    res.json({ flashcards: Array.isArray(parsed) ? parsed : [] });
+    const parsed = parseJsonArray(interaction.output_text);
+    const flashcards = parsed
+      .filter((item): item is Record<string, unknown> => isPlainObject(item))
+      .map((item) => ({
+        front: typeof item.front === 'string' ? item.front.trim() : '',
+        back: typeof item.back === 'string' ? item.back.trim() : '',
+        difficulty:
+          item.difficulty === 'easy' || item.difficulty === 'hard' ? item.difficulty : 'medium',
+      }))
+      .filter((card) => card.front && card.back);
+
+    if (flashcards.length === 0) {
+      throw new ApiError(502, 'Could not generate flashcards from that input. Please add a bit more detail and try again.');
+    }
+    res.json({ flashcards });
   } catch (err) {
     console.error('POST /api/gemini/flashcards failed:', err);
     const { status, message } = formatGeminiError(err);
@@ -353,7 +441,7 @@ IMPORTANT: Ensure the content (front and back) is written in English. Return JSO
   }
 });
 
-// Summarize study notes
+// Summarize study notes (supports optional image/PDF attachment)
 app.post('/api/gemini/summarize', async (req, res) => {
   try {
     if (!isPlainObject(req.body)) {
@@ -361,21 +449,39 @@ app.post('/api/gemini/summarize', async (req, res) => {
     }
     const textContext =
       typeof req.body.textContext === 'string' ? req.body.textContext.trim().slice(0, 25000) : '';
+    const hasAttachment = req.body.attachment !== undefined && req.body.attachment !== null;
+    const attachment = hasAttachment ? sanitizeAttachment(req.body.attachment) : null;
 
-    if (!textContext) {
-      throw new ApiError(400, 'Please provide text to summarize.');
+    if (!textContext && !attachment) {
+      throw new ApiError(400, 'Please provide text or a supported file to summarize.');
     }
 
     const ai = getGeminiClient();
+    const prompt = textContext
+      ? `Summarize the following study notes into concise, structured bullet points in English. Highlight key terms and main formulas/takeaways. Context: ${textContext.substring(0, 15000)}`
+      : 'Extract and summarize the key concepts, terminology, and takeaways from this study material into concise, structured bullet points in English.';
+
+    const input: InputBlock[] = attachment
+      ? [toAttachmentBlock(attachment), { type: 'text', text: prompt }]
+      : [{ type: 'text', text: prompt }];
+
     const interaction = await withRetry(() =>
-      ai.interactions.create({
-        model: MODEL,
-        input: `Summarize the following study notes into concise, structured bullet points in English. Highlight key terms and main formulas/takeaways. Context: ${textContext.substring(0, 15000)}`,
-        store: false,
-      })
+      ai.interactions.create(
+        {
+          model: MODEL,
+          input,
+          generation_config: { thinking_level: 'low' },
+          store: false,
+        },
+        { maxRetries: 0 }
+      )
     );
 
-    res.json({ summary: interaction.output_text?.trim() || 'Could not generate summary.' });
+    const summary = interaction.output_text?.trim();
+    if (!summary) {
+      throw new ApiError(502, 'Could not generate a summary. Please try again.');
+    }
+    res.json({ summary });
   } catch (err) {
     console.error('POST /api/gemini/summarize failed:', err);
     const { status, message } = formatGeminiError(err);
@@ -388,12 +494,16 @@ app.post('/api/gemini/motivation', async (_req, res) => {
   try {
     const ai = getGeminiClient();
     const interaction = await withRetry(() =>
-      ai.interactions.create({
-        model: MODEL,
-        input:
-          'Give me a short, powerful, modern motivational quote for a student in English. Include the author if known. Just return the single quote text.',
-        store: false,
-      })
+      ai.interactions.create(
+        {
+          model: MODEL,
+          input:
+            'Give me a short, powerful, modern motivational quote for a student in English. Include the author if known. Just return the single quote text.',
+          generation_config: { thinking_level: 'minimal' },
+          store: false,
+        },
+        { maxRetries: 0 }
+      )
     );
 
     const quote = interaction.output_text?.trim();
@@ -425,38 +535,62 @@ app.post('/api/gemini/study-plan', async (req, res) => {
 Assume the student has 4-6 hours available. Include breaks (type: break). Output in English.`;
 
     const interaction = await withRetry(() =>
-      ai.interactions.create({
-        model: MODEL,
-        input: prompt,
-        store: false,
-        response_format: {
-          type: 'text',
-          mime_type: 'application/json',
-          schema: {
-            type: 'array',
-            items: {
-              type: 'object',
-              properties: {
-                title: { type: 'string', description: 'Title of session in English' },
-                startTime: { type: 'string', description: '24h format e.g. 09:00' },
-                endTime: { type: 'string', description: '24h format e.g. 10:00' },
-                type: { type: 'string', enum: ['study', 'break', 'review'] },
+      ai.interactions.create(
+        {
+          model: MODEL,
+          input: prompt,
+          generation_config: { thinking_level: 'low' },
+          store: false,
+          response_format: {
+            type: 'text',
+            mime_type: 'application/json',
+            schema: {
+              type: 'array',
+              items: {
+                type: 'object',
+                properties: {
+                  title: { type: 'string', description: 'Title of session in English' },
+                  startTime: { type: 'string', description: '24h format e.g. 09:00' },
+                  endTime: { type: 'string', description: '24h format e.g. 10:00' },
+                  type: { type: 'string', enum: ['study', 'break', 'review'] },
+                },
+                required: ['title', 'startTime', 'endTime', 'type'],
               },
-              required: ['title', 'startTime', 'endTime', 'type'],
             },
           },
         },
-      })
+        { maxRetries: 0 }
+      )
     );
 
-    const jsonStr = interaction.output_text?.trim() || '[]';
-    const parsed = JSON.parse(jsonStr);
-    res.json({ plan: Array.isArray(parsed) ? parsed : [] });
+    const parsed = parseJsonArray(interaction.output_text);
+    const plan = parsed
+      .filter((item): item is Record<string, unknown> => isPlainObject(item))
+      .map((item) => ({
+        title: typeof item.title === 'string' ? item.title.trim() : '',
+        startTime: typeof item.startTime === 'string' ? item.startTime.trim() : '09:00',
+        endTime: typeof item.endTime === 'string' ? item.endTime.trim() : '10:00',
+        type:
+          item.type === 'break' || item.type === 'review' ? item.type : ('study' as const),
+      }))
+      .filter((session) => session.title);
+
+    if (plan.length === 0) {
+      throw new ApiError(502, 'Could not create a study schedule from those goals. Try adding more specific tasks.');
+    }
+    res.json({ plan });
   } catch (err) {
     console.error('POST /api/gemini/study-plan failed:', err);
     const { status, message } = formatGeminiError(err);
     res.status(status).json({ error: message });
   }
+});
+
+// JSON error handler for body-parser / Express errors on /api routes
+app.use('/api', (err: unknown, _req: Request, res: Response, _next: NextFunction) => {
+  console.error('API middleware error:', err);
+  const { status, message } = formatGeminiError(err);
+  res.status(status).json({ error: message });
 });
 
 // Return JSON 404 for unknown API routes

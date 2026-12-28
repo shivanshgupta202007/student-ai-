@@ -20,6 +20,7 @@ const FlashcardsPage: React.FC = () => {
   const [isSummarizing, setIsSummarizing] = useState(false);
   const [summary, setSummary] = useState('');
   const [showTools, setShowTools] = useState(false);
+  const [aiError, setAiError] = useState<string | null>(null);
   
   // Manual Card Creation Modal
   const [showManualModal, setShowManualModal] = useState(false);
@@ -102,6 +103,7 @@ const FlashcardsPage: React.FC = () => {
   const handleGenerateCards = async () => {
     if (!inputTopic && !inputText) return;
     setIsGenerating(true);
+    setAiError(null);
     try {
       const newCards = await generateFlashcards(inputTopic, inputText);
       
@@ -122,9 +124,12 @@ const FlashcardsPage: React.FC = () => {
         setCards(updatedLibrary);
         setCurrentIndex(updatedLibrary.length - formattedCards.length);
         setIsFlipped(false);
+      } else {
+        setAiError('No flashcards could be generated from that input. Try adding more detail.');
       }
     } catch (err) {
       console.error("Flashcards generation error", err);
+      setAiError(err instanceof Error && err.message ? err.message : 'Failed to generate flashcards. Please try again.');
     } finally {
       setIsGenerating(false);
     }
@@ -133,11 +138,13 @@ const FlashcardsPage: React.FC = () => {
   const handleSummarize = async () => {
     if (!inputText) return;
     setIsSummarizing(true);
+    setAiError(null);
     try {
       const text = await summarizeNotes(inputText);
       setSummary(text);
     } catch (err) {
       console.error("Summarize error", err);
+      setAiError(err instanceof Error && err.message ? err.message : 'Failed to summarize notes. Please try again.');
     } finally {
       setIsSummarizing(false);
     }
@@ -253,7 +260,16 @@ const FlashcardsPage: React.FC = () => {
 
       {/* AI Tools Section */}
       {showTools && (
-        <div className="bg-white p-6 rounded-3xl border border-indigo-100 shadow-sm animate-fade-in grid md:grid-cols-2 gap-6">
+        <div className="bg-white p-6 rounded-3xl border border-indigo-100 shadow-sm animate-fade-in space-y-4">
+          {aiError && (
+            <div className="bg-red-50 border border-red-200 text-red-700 text-sm px-4 py-3 rounded-xl flex items-center justify-between gap-2">
+              <span>{aiError}</span>
+              <button onClick={() => setAiError(null)} className="text-red-500 hover:text-red-700 shrink-0" aria-label="Dismiss error">
+                <X size={16} />
+              </button>
+            </div>
+          )}
+          <div className="grid md:grid-cols-2 gap-6">
           <div className="space-y-4">
             <h3 className="font-semibold text-gray-800 flex items-center gap-2">
               <Sparkles size={18} className="text-indigo-600" /> 
@@ -305,6 +321,7 @@ const FlashcardsPage: React.FC = () => {
                 Summarized bullet points will appear here...
               </div>
             )}
+          </div>
           </div>
         </div>
       )}

@@ -53,10 +53,10 @@ const Layout: React.FC = () => {
 
   const handleResetData = () => {
     if (window.confirm("Are you sure you want to reset demo data back to default?")) {
-      localStorage.removeItem('tasks_data');
-      localStorage.removeItem('flashcards_data');
-      localStorage.removeItem('study_plan_data');
-      localStorage.removeItem('docs_data');
+      localStorage.removeItem('tasks');
+      localStorage.removeItem('flashcards');
+      localStorage.removeItem('study_plan');
+      localStorage.removeItem('documents');
       localStorage.removeItem('chat_history');
       window.location.reload();
     }

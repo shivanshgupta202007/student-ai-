@@ -10,6 +10,7 @@ const StudyPlanPage: React.FC = () => {
   const [showGenModal, setShowGenModal] = useState(false);
   const [showAddModal, setShowAddModal] = useState(false);
   const [goalsInput, setGoalsInput] = useState('');
+  const [genError, setGenError] = useState<string | null>(null);
   
   // Custom Session State
   const [sessionTitle, setSessionTitle] = useState('');
@@ -25,6 +26,7 @@ const StudyPlanPage: React.FC = () => {
     if (!goalsInput.trim()) return;
     
     setIsGenerating(true);
+    setGenError(null);
     try {
       const newPlan = await generateStudyPlan(goalsInput);
       if (newPlan && newPlan.length > 0) {
@@ -43,9 +45,12 @@ const StudyPlanPage: React.FC = () => {
         db.setStudyPlan(formatted);
         setShowGenModal(false);
         setGoalsInput('');
+      } else {
+        setGenError('Could not generate a schedule from those goals. Try adding more detail.');
       }
     } catch (e) {
       console.error("Auto plan generation failed", e);
+      setGenError(e instanceof Error && e.message ? e.message : 'Failed to generate study plan. Please try again.');
     } finally {
       setIsGenerating(false);
     }
@@ -90,11 +95,16 @@ const StudyPlanPage: React.FC = () => {
                 <Sparkles className="text-indigo-600" size={20} />
                 AI Auto-Schedule
               </h3>
-              <button onClick={() => setShowGenModal(false)} className="text-gray-400 hover:text-gray-600">
+              <button onClick={() => { setShowGenModal(false); setGenError(null); }} className="text-gray-400 hover:text-gray-600">
                 <X size={20} />
               </button>
             </div>
             <p className="text-sm text-gray-500 mb-4">Tell AI what you need to study today. Be specific about subjects, assignments, and test preparation.</p>
+            {genError && (
+              <div className="mb-3 bg-red-50 border border-red-200 text-red-700 text-xs px-3 py-2.5 rounded-xl">
+                {genError}
+              </div>
+            )}
             <textarea 
               className="w-full p-3 bg-gray-50 border border-gray-200 rounded-xl h-32 focus:ring-2 focus:ring-indigo-500 outline-none resize-none mb-4 text-sm"
               placeholder="e.g., I need 2 hours for Organic Chemistry midterm prep, 1 hour to finish my Literature essay, and a quick Spanish vocabulary review."

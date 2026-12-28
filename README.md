@@ -49,9 +49,10 @@ All Gemini API requests run securely on the Express backend (`server.ts`) using 
 
 | Method | Endpoint | Description |
 | :--- | :--- | :--- |
+| `GET` | `/api/health` | Health check endpoint returning `{ "status": "ok" }` |
 | `POST` | `/api/gemini/chat/stream` | Streams AI Study Coach responses over Server-Sent Events (supports text history and image/PDF attachments) |
 | `POST` | `/api/gemini/flashcards` | Generates structured JSON flashcards (`front`, `back`, `difficulty`) from a topic or notes |
-| `POST` | `/api/gemini/summarize` | Summarizes study notes into concise bullet points |
+| `POST` | `/api/gemini/summarize` | Summarizes study notes or uploaded image/PDF files into concise bullet points |
 | `POST` | `/api/gemini/motivation` | Returns a short motivational quote for the dashboard |
 | `POST` | `/api/gemini/study-plan` | Generates a structured daily study schedule (`title`, `startTime`, `endTime`, `type`) from study goals |
 

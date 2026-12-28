@@ -8,6 +8,7 @@ const UploadPage: React.FC = () => {
   const [files, setFiles] = useState<File[]>([]);
   const [uploading, setUploading] = useState(false);
   const [success, setSuccess] = useState(false);
+  const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [docLibrary, setDocLibrary] = useState<DocumentItem[]>([]);
 
   useEffect(() => {
@@ -41,68 +42,89 @@ const UploadPage: React.FC = () => {
   const handleUpload = async () => {
     if (files.length === 0) return;
     setUploading(true);
+    setErrorMessage(null);
+    const failedFiles: string[] = [];
+    let lastError = '';
     
     try {
+        let addedCount = 0;
         for (const file of files) {
+            if (file.size > 15 * 1024 * 1024) {
+                failedFiles.push(`${file.name} (exceeds 15 MB)`);
+                continue;
+            }
+
             let processedText = "";
             let fileDataUrl = "";
-            
-            // Read file based on type
-            if (file.type.startsWith('image/')) {
-                const base64 = await new Promise<string>((resolve) => {
-                    const reader = new FileReader();
-                    reader.onload = () => resolve(reader.result as string);
-                    reader.readAsDataURL(file);
-                });
-                fileDataUrl = base64;
-                try {
-                    processedText = await summarizeNotes(`This is an uploaded student sketch / lecture note file named "${file.name}". Please transcribe it or extract the core concepts in detail in English.`);
-                } catch {
-                    processedText = `Core concepts extracted from visual notes in ${file.name}.`;
-                }
-            } else if (file.type === "text/plain" || file.name.endsWith('.md') || file.name.endsWith('.txt')) {
-                const content = await new Promise<string>((resolve) => {
-                    const reader = new FileReader();
-                    reader.onload = () => resolve(reader.result as string);
-                    reader.readAsText(file);
-                });
-                processedText = content;
-            } else {
-                // PDF/DOCX: Provide smart AI content synthesis based on subject theme
-                try {
-                    processedText = await summarizeNotes(`This is an uploaded student reference file titled "${file.name}". Generate a complete, detailed, easy-to-study set of structured lecture notes on this subject theme in English.`);
-                } catch {
-                    processedText = `Detailed study concepts and formulas outlined for ${file.name}.`;
-                }
-            }
-            
-            // Generate summary
             let summaryText = "";
+
             try {
-                summaryText = await summarizeNotes(`Based on the following notes content, write a concise 3-phrase key takeaways summary in English: \n ${processedText}`);
-            } catch {
-                summaryText = `Study material for ${file.name} parsed and indexed in library.`;
+                if (file.type.startsWith('image/') || file.type === 'application/pdf') {
+                    const base64 = await new Promise<string>((resolve, reject) => {
+                        const reader = new FileReader();
+                        reader.onload = () => resolve(reader.result as string);
+                        reader.onerror = () => reject(new Error(`Could not read ${file.name}.`));
+                        reader.readAsDataURL(file);
+                    });
+                    fileDataUrl = base64;
+                    const attachment = {
+                        name: file.name,
+                        mimeType: file.type,
+                        data: base64,
+                    };
+                    processedText = await summarizeNotes(
+                        `Extract the core concepts, definitions, and study notes from this uploaded file named "${file.name}" in clear structured English.`,
+                        attachment
+                    );
+                    summaryText = processedText;
+                } else if (file.type === "text/plain" || file.type === "text/markdown" || file.name.endsWith('.md') || file.name.endsWith('.txt')) {
+                    const content = await new Promise<string>((resolve, reject) => {
+                        const reader = new FileReader();
+                        reader.onload = () => resolve(reader.result as string);
+                        reader.onerror = () => reject(new Error(`Could not read ${file.name}.`));
+                        reader.readAsText(file);
+                    });
+                    processedText = content;
+                    summaryText = await summarizeNotes(content);
+                } else {
+                    failedFiles.push(`${file.name} (unsupported format — use PDF, PNG, JPG, TXT, or MD)`);
+                    continue;
+                }
+
+                db.addDocument({
+                    id: `doc-${Date.now()}-${Math.random().toString(36).substr(2, 4)}`,
+                    name: file.name,
+                    mimeType: file.type || "text/plain",
+                    data: fileDataUrl,
+                    textContext: processedText,
+                    summary: summaryText,
+                    uploadedAt: new Date().toISOString()
+                });
+                addedCount++;
+            } catch (fileErr) {
+                console.error(`Error processing ${file.name}:`, fileErr);
+                lastError = fileErr instanceof Error && fileErr.message ? fileErr.message : '';
+                failedFiles.push(file.name);
             }
-            
-            // Persist to document repository list
-            db.addDocument({
-                id: `doc-${Date.now()}-${Math.random().toString(36).substr(2, 4)}`,
-                name: file.name,
-                mimeType: file.type || "application/pdf",
-                data: fileDataUrl,
-                textContext: processedText,
-                summary: summaryText,
-                uploadedAt: new Date().toISOString()
-            });
         }
         
         // Refresh List
         setDocLibrary(db.getDocuments());
-        setSuccess(true);
-        setTimeout(() => setSuccess(false), 3000);
-        setFiles([]);
+        if (failedFiles.length > 0) {
+            setErrorMessage(
+                `Could not process ${failedFiles.join(', ')}.${lastError ? ` ${lastError}` : ''}`
+            );
+        }
+        if (addedCount > 0) {
+            setSuccess(true);
+            setTimeout(() => setSuccess(false), 3000);
+            if (failedFiles.length === 0) {
+                setFiles([]);
+            }
+        }
     } catch (err) {
         console.error("Error processing notes:", err);
+        setErrorMessage(err instanceof Error && err.message ? err.message : 'Failed to process files.');
     } finally {
         setUploading(false);
     }
@@ -117,8 +139,17 @@ const UploadPage: React.FC = () => {
     <div className="max-w-4xl mx-auto py-8 space-y-12 animate-fade-in">
       <div>
         <h1 className="text-2xl font-bold text-gray-900 mb-2">Upload Lecture Notes</h1>
-        <p className="text-gray-500">Supported formats: PDF, Text, Markdown, JPG, PNG (Max 50MB)</p>
+        <p className="text-gray-500">Supported formats: PDF, Text, Markdown, JPG, PNG (Max 15MB)</p>
       </div>
+
+      {errorMessage && (
+        <div className="bg-red-50 border border-red-200 text-red-700 text-sm px-4 py-3 rounded-2xl flex items-center justify-between gap-2">
+          <span>{errorMessage}</span>
+          <button onClick={() => setErrorMessage(null)} className="text-red-500 hover:text-red-700 shrink-0" aria-label="Dismiss error">
+            <X size={16} />
+          </button>
+        </div>
+      )}
 
       <div 
         onDragOver={handleDragOver}
@@ -136,7 +167,7 @@ const UploadPage: React.FC = () => {
         <h3 className="text-lg font-semibold text-gray-900 mb-2">Drag & drop files here</h3>
         <p className="text-gray-500 mb-6">or</p>
         <label className="inline-block">
-            <input type="file" multiple className="hidden" onChange={handleFileInput} accept=".pdf,.docx,.jpg,.png,.txt,.md" />
+            <input type="file" multiple className="hidden" onChange={handleFileInput} accept=".pdf,.jpg,.jpeg,.png,.webp,.gif,.txt,.md" />
             <span className="px-6 py-3 bg-indigo-600 text-white rounded-xl cursor-pointer hover:bg-indigo-700 transition-colors font-medium">
                 Browse Files
             </span>

@@ -9,14 +9,45 @@ export interface ClientChatSession {
   history: ChatHistoryItem[];
 }
 
+const DEFAULT_TIMEOUT_MS = 45_000;
+
+async function fetchWithTimeout(
+  url: string,
+  init: RequestInit,
+  timeoutMs = DEFAULT_TIMEOUT_MS
+): Promise<Response> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    return await fetch(url, { ...init, signal: controller.signal });
+  } catch (err) {
+    if (err instanceof DOMException && err.name === 'AbortError') {
+      throw new Error('The request timed out. Please try again.');
+    }
+    throw new Error('Unable to reach the server. Please check your connection and try again.');
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 async function readErrorMessage(response: Response, fallback: string): Promise<string> {
   try {
-    const data = await response.json();
-    if (data && typeof data.error === 'string' && data.error.trim()) {
-      return data.error;
+    const contentType = response.headers.get('content-type') || '';
+    if (contentType.includes('application/json')) {
+      const data = await response.json();
+      if (data && typeof data.error === 'string' && data.error.trim()) {
+        return data.error;
+      }
     }
   } catch {
     // ignore JSON parse failures
+  }
+
+  if (response.status === 413) {
+    return 'The uploaded file or message is too large. Please try a smaller file.';
+  }
+  if (response.status === 502 || response.status === 503 || response.status === 504) {
+    return 'The AI service is temporarily unavailable. Please try again in a moment.';
   }
   return fallback;
 }
@@ -37,15 +68,19 @@ export const sendMessageStream = async (
   text: string,
   attachments: FileAttachment[] = []
 ): Promise<AsyncIterable<{ text?: string }>> => {
-  const response = await fetch('/api/gemini/chat/stream', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({
-      message: text,
-      attachments,
-      history: chat?.history ?? [],
-    }),
-  });
+  const response = await fetchWithTimeout(
+    '/api/gemini/chat/stream',
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        message: text,
+        attachments,
+        history: chat?.history ?? [],
+      }),
+    },
+    60_000
+  );
 
   if (!response.ok) {
     const msg = await readErrorMessage(
@@ -121,19 +156,22 @@ export const sendMessageStream = async (
       if (buffer.trim().startsWith('data:')) {
         const payload = buffer.trim().slice(5).trim();
         if (payload && payload !== '[DONE]') {
+          let parsed: { text?: string; error?: string } | null = null;
           try {
-            const parsed = JSON.parse(payload) as { text?: string; error?: string };
-            if (parsed.error) throw new Error(parsed.error);
-            if (parsed.text) {
-              fullText += parsed.text;
-              yield { text: parsed.text };
-            }
-          } catch (err) {
-            if (err instanceof Error && err.message && !(err instanceof SyntaxError)) {
-              throw err;
-            }
+            parsed = JSON.parse(payload) as { text?: string; error?: string };
+          } catch {
+            parsed = null;
+          }
+          if (parsed?.error) throw new Error(parsed.error);
+          if (parsed?.text) {
+            fullText += parsed.text;
+            yield { text: parsed.text };
           }
         }
+      }
+
+      if (!fullText.trim()) {
+        throw new Error('The AI coach did not return a response. Please try again.');
       }
 
       recordTurn();
@@ -147,14 +185,14 @@ export const generateFlashcards = async (
   topic: string,
   textContext: string
 ): Promise<Array<Pick<Flashcard, 'front' | 'back' | 'difficulty'>>> => {
-  const response = await fetch('/api/gemini/flashcards', {
+  const response = await fetchWithTimeout('/api/gemini/flashcards', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ topic, textContext }),
   });
 
   if (!response.ok) {
-    const msg = await readErrorMessage(response, 'Failed to generate flashcards.');
+    const msg = await readErrorMessage(response, 'Failed to generate flashcards. Please try again.');
     throw new Error(msg);
   }
 
@@ -162,15 +200,21 @@ export const generateFlashcards = async (
   return Array.isArray(data.flashcards) ? data.flashcards : [];
 };
 
-export const summarizeNotes = async (textContext: string): Promise<string> => {
-  const response = await fetch('/api/gemini/summarize', {
+export const summarizeNotes = async (
+  textContext: string,
+  attachment?: FileAttachment
+): Promise<string> => {
+  const response = await fetchWithTimeout('/api/gemini/summarize', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ textContext }),
+    body: JSON.stringify({
+      textContext,
+      ...(attachment ? { attachment } : {}),
+    }),
   });
 
   if (!response.ok) {
-    const msg = await readErrorMessage(response, 'Failed to summarize notes.');
+    const msg = await readErrorMessage(response, 'Failed to summarize notes. Please try again.');
     throw new Error(msg);
   }
 
@@ -179,10 +223,14 @@ export const summarizeNotes = async (textContext: string): Promise<string> => {
 };
 
 export const generateMotivation = async (): Promise<string> => {
-  const response = await fetch('/api/gemini/motivation', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-  });
+  const response = await fetchWithTimeout(
+    '/api/gemini/motivation',
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+    },
+    20_000
+  );
 
   if (!response.ok) {
     const msg = await readErrorMessage(response, 'Failed to load daily motivation.');
@@ -199,14 +247,14 @@ export const generateMotivation = async (): Promise<string> => {
 export const generateStudyPlan = async (
   goals: string
 ): Promise<Array<Omit<StudyPlanItem, 'id'>>> => {
-  const response = await fetch('/api/gemini/study-plan', {
+  const response = await fetchWithTimeout('/api/gemini/study-plan', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ goals }),
   });
 
   if (!response.ok) {
-    const msg = await readErrorMessage(response, 'Failed to generate study plan.');
+    const msg = await readErrorMessage(response, 'Failed to generate study plan. Please try again.');
     throw new Error(msg);
   }
 
